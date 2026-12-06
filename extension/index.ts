@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { applyApiCostEstimate } from "./pricing.ts";
+import { errorMessageOf } from "./fs-atomic.ts";
 import { fetchCliQuota, type AntigravityQuotaSnapshot } from "./usage-accounting.ts";
 import { createQuotaUsageProvider } from "./quota-usage.ts";
 import { ensureLoopbackBypass } from "./proxy-env.ts";
@@ -820,7 +821,15 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     catalog: catalogStore,
     prepareRuntime,
     runtimeAuthReady: async () => {
-      const plan = selectedLaunchPlan ?? await inspectRuntimeLaunchPlan(stateDir);
+      let plan: RuntimeLaunchPlan;
+      try {
+        plan = selectedLaunchPlan ?? await inspectRuntimeLaunchPlan(stateDir);
+      } catch (error) {
+        return { runtimeUnavailable: errorMessageOf(error) };
+      }
+      if (!plan.target) {
+        return { runtimeUnavailable: "No ACP runtime is installed. Install the managed runtime or provide a usable agy CLI." };
+      }
       return authReady({ runtimeSource: plan.source, inspectCliSource: true });
     },
     getContextSettings: () => contextSettings,

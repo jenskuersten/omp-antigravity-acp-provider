@@ -111,9 +111,24 @@ if (process.env.OMP_STATUS_READONLY_TEST_CHILD === "1") {
   test("status with no installed runtime does not install or persist a selection", async t => {
     const fixture = await statusFixture(t);
     const before = filesUnder(fixture.root);
+    process.env.GEMINI_API_KEY = "fixture-api-key";
     await fixture.command("");
     assert.match(fixture.notices.at(-1)!, /Antigravity ACP \(OMP adapter\)/);
-    assert.match(fixture.notices.at(-1)!, /Login:\s+not ready/);
+    assert.match(fixture.notices.at(-1)!, /Login:\s+unknown · runtime unavailable/);
+    assert.match(fixture.notices.at(-1)!, /Runtime warning:.*No ACP runtime is installed/);
+    assert.deepEqual(filesUnder(fixture.root), before);
+  });
+
+  test("status distinguishes credential inspection failure from runtime availability", { skip: process.platform === "win32" }, async t => {
+    const fixture = await statusFixture(t, true);
+    fs.rmSync(path.join(fixture.gemini, "antigravity-cli", "antigravity-oauth-token"));
+    keychain.present = async () => { throw new Error("credential store unavailable"); };
+    const before = filesUnder(fixture.root);
+    await fixture.command("status");
+    const notice = fixture.notices.at(-1)!;
+    assert.match(notice, /Login:\s+unknown · credential inspection failed/);
+    assert.match(notice, /Auth warning:.*credential store unavailable/);
+    assert.doesNotMatch(notice, /runtime unavailable|Runtime warning:/);
     assert.deepEqual(filesUnder(fixture.root), before);
   });
 } else {

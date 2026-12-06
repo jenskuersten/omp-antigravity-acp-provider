@@ -78,7 +78,7 @@ export interface CommandControllerDeps {
   catalog: CatalogStore;
   prepareRuntime: () => Promise<void>;
   // Read-only readiness for the adapter's selected runtime channel.
-  runtimeAuthReady?: () => Promise<boolean>;
+  runtimeAuthReady?: () => Promise<boolean | { runtimeUnavailable: string }>;
   getContextSettings: () => ContextSettings;
   setContextSettings: (next: ContextSettings) => void;
   getToolPolicy: () => ToolPolicy;
@@ -596,16 +596,23 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const thinking = [...deps.connections].map(connection => connection.confirmedThinking).filter((value): value is { model: string; effort: string } => Boolean(value));
       const stopped = snapshot.processes.filter(process => process.alive === false).length;
       const ignoredNoise = snapshot.processes.reduce((total, process) => total + (process.ignoredStdoutNoiseLines ?? 0), 0);
-      let login = "unknown · runtime unavailable";
+      let login = "unknown · credential inspection failed";
       let runtimeWarning: string | undefined;
+      let authWarning: string | undefined;
       try {
         const ready = await (deps.runtimeAuthReady?.() ?? authReady());
-        login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
+        if (typeof ready === "object") {
+          login = "unknown · runtime unavailable";
+          runtimeWarning = ready.runtimeUnavailable;
+        } else {
+          login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
+        }
       } catch (error) {
-        runtimeWarning = errorMessageOf(error);
+        authWarning = errorMessageOf(error);
       }
       ctx.ui.notify(section("Antigravity ACP (OMP adapter)", [
         ["Login", login],
+        ["Auth warning", authWarning],
         ["Runtime", versions.join(", ") || undefined],
         ["Native channel", channels.join(", ") || undefined],
         ["Permission", requestedDisplay === wireLabel ? requestedDisplay : `requested ${requestedDisplay} → wire ${wireLabel}`],

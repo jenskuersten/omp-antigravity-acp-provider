@@ -72,7 +72,7 @@ async function checkCliLoginGuard() {
     { name: "managed runtime rejects CLI login", token: cliToken, managed: true, succeeds: false },
     { name: "managed inference accepts keychain-only login", managed: true, keychainLogin: true, succeeds: true },
     { name: "managed preflight rejects CLI-only keychain", managed: true, cliKeychain: true, succeeds: false },
-    { name: "CLI status recognizes synced login without writes", token: cliToken, synced: true, statusOnly: true, succeeds: true },
+    { name: "CLI status recognizes synced login without writes", synced: true, statusOnly: true, succeeds: true },
     { name: "CLI status recognizes personal login without syncing", token: cliToken, statusOnly: true, succeeds: true },
     { name: "CLI status honors logout without syncing", token: cliToken, loggedOut: true, statusOnly: true, succeeds: false },
     { name: "unavailable pinned runtime status retains diagnostics", missingRuntime: true, statusOnly: true, succeeds: false },
