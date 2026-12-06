@@ -5,8 +5,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { registerOmpAdapter } from "../extension/index.ts";
-import { secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
+import { registerOmpAdapter, syncAntigravityOAuthToken } from "../extension/index.ts";
+import { keychain, secretService, type OmpCommandContext } from "../extension/auth-sync.ts";
 import { inspectRuntimeLaunchPlan, resolveLaunchTarget, type DirectCommand } from "../extension/runtime/launch.ts";
 import type { TierConnection } from "../extension/runtime.mjs";
 
@@ -56,24 +56,36 @@ function quotaConnection(captured: CapturedConnection[], options: ConstructorPar
   return connection as unknown as TierConnection;
 }
 
-test("quota ACP sessions use the verified launch record from the selected plan", async () => {
+for (const managedKeychain of [false, true]) {
+test(managedKeychain ? "managed quota accepts an existing keychain login without an API key" : "quota ACP sessions use the verified launch record from the selected plan", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-quota-launch-"));
   const state = path.join(root, "state");
   const geminiHome = path.join(root, "gemini");
-  const cli = path.join(root, "agy-fixture");
+  const home = path.join(root, "home");
+  const cli = managedKeychain
+    ? path.join(home, ".local", "opt", "agy-acp", "current", "agy_acp_server.par")
+    : path.join(root, "agy-fixture");
   await fs.mkdir(state, { recursive: true });
+  await fs.mkdir(path.dirname(cli), { recursive: true });
+  if (managedKeychain) await fs.writeFile(path.join(state, "config.json"), JSON.stringify({ runtimeSource: "managed" }));
   await fs.writeFile(cli, "#!/bin/sh\nexit 0\n");
   await fs.chmod(cli, 0o755);
   const previous = {
     AGY_ACP_BIN: process.env.AGY_ACP_BIN,
+    HOME: process.env.HOME,
+    homedir: os.homedir,
+    keychainPresent: keychain.present,
     GEMINI_HOME: process.env.GEMINI_HOME,
     GEMINI_API_KEY: process.env.GEMINI_API_KEY,
     secretPresent: secretService.present,
     secretRemove: secretService.remove,
   };
-  process.env.AGY_ACP_BIN = cli;
+  process.env.HOME = home;
+  os.homedir = () => home;
+  if (managedKeychain) delete process.env.AGY_ACP_BIN; else process.env.AGY_ACP_BIN = cli;
   process.env.GEMINI_HOME = geminiHome;
-  process.env.GEMINI_API_KEY = "offline-fixture";
+  if (managedKeychain) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = "offline-fixture";
+  keychain.present = async () => managedKeychain;
   secretService.present = async () => false;
   secretService.remove = async () => undefined;
   const captured: CapturedConnection[] = [];
@@ -100,6 +112,9 @@ test("quota ACP sessions use the verified launch record from the selected plan",
     assert.equal(captured[0]?.args, undefined);
     assert.equal(expected.command, cli);
   } finally {
+    if (previous.HOME === undefined) delete process.env.HOME; else process.env.HOME = previous.HOME;
+    os.homedir = previous.homedir;
+    keychain.present = previous.keychainPresent;
     if (previous.AGY_ACP_BIN === undefined) delete process.env.AGY_ACP_BIN; else process.env.AGY_ACP_BIN = previous.AGY_ACP_BIN;
     if (previous.GEMINI_HOME === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = previous.GEMINI_HOME;
     if (previous.GEMINI_API_KEY === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = previous.GEMINI_API_KEY;
@@ -109,12 +124,15 @@ test("quota ACP sessions use the verified launch record from the selected plan",
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+}
 
 // A CLI-only login lives in agy's default profile, while the quota probe runs
 // agy against the isolated antigravity-acp profile. The fixture agy reports
 // quota only when that profile holds a token, as the real CLI does; without
 // one it would start its interactive sign-in.
 interface CliQuotaFixture { root: string; state: string; bin: string; geminiHome: string }
+
+const cliQuotaToken = JSON.stringify({ token: { refresh_token: "synthetic-cli-refresh-token" } });
 
 async function cliQuotaFixture(options: { loggedOut: boolean }): Promise<CliQuotaFixture> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cli-quota-sync-"));
@@ -124,7 +142,7 @@ async function cliQuotaFixture(options: { loggedOut: boolean }): Promise<CliQuot
   await fs.mkdir(state, { recursive: true });
   await fs.mkdir(bin, { recursive: true });
   await fs.mkdir(path.join(geminiHome, "antigravity-cli"), { recursive: true });
-  await fs.writeFile(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"), "cli-fixture-token");
+  await fs.writeFile(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"), cliQuotaToken);
   if (options.loggedOut) {
     await fs.mkdir(path.join(geminiHome, "antigravity-acp"), { recursive: true });
     await fs.writeFile(path.join(geminiHome, "antigravity-acp", "logged-out"), "{}\n");
@@ -181,7 +199,7 @@ test("CLI quota syncs the CLI login into the isolated profile before probing", {
     assert.ok(report && report.limits.length > 0, "a CLI-only login must still produce a quota report");
     assert.equal(
       await fs.readFile(path.join(fixture.geminiHome, "antigravity-acp", "antigravity-oauth-token"), "utf8"),
-      "cli-fixture-token",
+      cliQuotaToken,
     );
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
@@ -193,6 +211,62 @@ test("CLI quota does not revive a login after an explicit logout", { skip: proce
   try {
     assert.equal(await cliQuotaReport(fixture), null, "a logged-out profile reports no quota");
     await assert.rejects(fs.access(path.join(fixture.geminiHome, "antigravity-acp", "antigravity-oauth-token")));
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("a malformed newer CLI token preserves the valid isolated login", async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: false });
+  const source = path.join(fixture.geminiHome, "antigravity-cli", "antigravity-oauth-token");
+  const target = path.join(fixture.geminiHome, "antigravity-acp", "antigravity-oauth-token");
+  const env = { GEMINI_HOME: fixture.geminiHome };
+  try {
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, cliQuotaToken);
+    for (const malformed of ["not-json", "null", "{}", '{"token":{"refresh_token":" "}}']) {
+      await fs.writeFile(source, malformed);
+      await fs.utimes(target, new Date(1_000), new Date(1_000));
+      await fs.utimes(source, new Date(2_000), new Date(2_000));
+      assert.equal(syncAntigravityOAuthToken(env), false);
+      assert.equal(await fs.readFile(target, "utf8"), cliQuotaToken);
+    }
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("an oversized CLI token is not copied into the isolated profile", async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: false });
+  const source = path.join(fixture.geminiHome, "antigravity-cli", "antigravity-oauth-token");
+  const target = path.join(fixture.geminiHome, "antigravity-acp", "antigravity-oauth-token");
+  const env = { GEMINI_HOME: fixture.geminiHome };
+  try {
+    await fs.writeFile(source, JSON.stringify({ token: { refresh_token: "x".repeat(2 * 1024 * 1024) } }));
+    assert.equal(syncAntigravityOAuthToken(env), false);
+    await assert.rejects(fs.access(target), { code: "ENOENT" });
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, cliQuotaToken);
+    await fs.utimes(target, new Date(1_000), new Date(1_000));
+    await fs.utimes(source, new Date(2_000), new Date(2_000));
+    assert.equal(syncAntigravityOAuthToken(env), false);
+    assert.equal(await fs.readFile(target, "utf8"), cliQuotaToken);
+  } finally {
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("a valid CLI token replaces a malformed newer isolated token", async () => {
+  const fixture = await cliQuotaFixture({ loggedOut: false });
+  const source = path.join(fixture.geminiHome, "antigravity-cli", "antigravity-oauth-token");
+  const target = path.join(fixture.geminiHome, "antigravity-acp", "antigravity-oauth-token");
+  try {
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, "{");
+    await fs.utimes(source, new Date(1_000), new Date(1_000));
+    await fs.utimes(target, new Date(2_000), new Date(2_000));
+    assert.equal(syncAntigravityOAuthToken({ GEMINI_HOME: fixture.geminiHome }), true);
+    assert.equal(await fs.readFile(target, "utf8"), cliQuotaToken);
   } finally {
     await fs.rm(fixture.root, { recursive: true, force: true });
   }

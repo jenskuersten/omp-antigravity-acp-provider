@@ -29,14 +29,16 @@ test("syncAntigravityOAuthToken copies the CLI token atomically into the ACP tre
   const cliToken = path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
   const acpDir = path.join(home, ".gemini", "antigravity-acp");
   const acpToken = path.join(acpDir, "antigravity-oauth-token");
+  const tokenData = '{\n  "token": { "refresh_token": "synthetic-token-1" }\n}\n';
+  const updatedTokenData = '{\n  "token": { "refresh_token": "synthetic-token-2" }\n}\n';
   try {
     // 1. Missing cli token -> false
     assert.equal(syncAntigravityOAuthToken(env), false);
 
     // 2. Fresh cli token -> syncs to acp directory
-    writeToken(cliToken, "TOKEN_DATA_1");
+    writeToken(cliToken, tokenData);
     assert.equal(syncAntigravityOAuthToken(env), true);
-    assert.equal(fs.readFileSync(acpToken, "utf8"), "TOKEN_DATA_1");
+    assert.equal(fs.readFileSync(acpToken, "utf8"), tokenData);
     if (process.platform !== "win32") {
       assert.equal(fs.statSync(acpDir).mode & 0o777, 0o700);
       assert.equal(fs.statSync(acpToken).mode & 0o777, 0o600);
@@ -48,9 +50,9 @@ test("syncAntigravityOAuthToken copies the CLI token atomically into the ACP tre
     assert.equal(syncAntigravityOAuthToken(env), false);
 
     // 4. Newer cli token -> copies updated data
-    writeToken(cliToken, "TOKEN_DATA_2", new Date(Date.now() + 10_000));
+    writeToken(cliToken, updatedTokenData, new Date(Date.now() + 10_000));
     assert.equal(syncAntigravityOAuthToken(env), true);
-    assert.equal(fs.readFileSync(acpToken, "utf8"), "TOKEN_DATA_2");
+    assert.equal(fs.readFileSync(acpToken, "utf8"), updatedTokenData);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -60,19 +62,22 @@ test("an explicit GEMINI_HOME owns both the CLI source and the ACP target", () =
   const { root, home } = fixture();
   const geminiHome = path.join(root, "custom-gemini");
   const env = { HOME: home, GEMINI_HOME: geminiHome };
+  const isolatedTokenData = '{\n  "token": { "refresh_token": "synthetic-isolated-token" }\n}\n';
+  const tildeTokenData = '{\n  "token": { "refresh_token": "synthetic-tilde-token" }\n}\n';
   try {
     // The personal CLI login must never be the source once GEMINI_HOME is set.
-    writeToken(path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "PERSONAL_TOKEN");
-    writeToken(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"), "ISOLATED_TOKEN");
+    writeToken(path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      JSON.stringify({ token: { refresh_token: "synthetic-personal-token" } }));
+    writeToken(path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"), isolatedTokenData);
     assert.equal(syncAntigravityOAuthToken(env), true);
-    assert.equal(fs.readFileSync(path.join(geminiHome, "antigravity-acp", "antigravity-oauth-token"), "utf8"), "ISOLATED_TOKEN");
+    assert.equal(fs.readFileSync(path.join(geminiHome, "antigravity-acp", "antigravity-oauth-token"), "utf8"), isolatedTokenData);
     assert.equal(fs.existsSync(path.join(home, ".gemini", "antigravity-acp")), false);
 
     // A relative `~` form resolves against the effective home, like the ACP tree.
     const tildeEnv = { HOME: home, GEMINI_HOME: "~/.gemini-alt" };
-    writeToken(path.join(home, ".gemini-alt", "antigravity-cli", "antigravity-oauth-token"), "TILDE_TOKEN");
+    writeToken(path.join(home, ".gemini-alt", "antigravity-cli", "antigravity-oauth-token"), tildeTokenData);
     assert.equal(syncAntigravityOAuthToken(tildeEnv), true);
-    assert.equal(fs.readFileSync(path.join(home, ".gemini-alt", "antigravity-acp", "antigravity-oauth-token"), "utf8"), "TILDE_TOKEN");
+    assert.equal(fs.readFileSync(path.join(home, ".gemini-alt", "antigravity-acp", "antigravity-oauth-token"), "utf8"), tildeTokenData);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -84,27 +89,29 @@ test("a recorded logout keeps the token sync from restoring the CLI login", () =
   const cliToken = path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
   const acpDir = path.join(home, ".gemini", "antigravity-acp");
   const acpToken = path.join(acpDir, "antigravity-oauth-token");
+  const tokenData = '{\n  "token": { "refresh_token": "synthetic-token" }\n}\n';
+  const updatedTokenData = '{\n  "token": { "refresh_token": "synthetic-token-after-logout" }\n}\n';
   try {
-    writeToken(cliToken, "TOKEN_DATA");
+    writeToken(cliToken, tokenData);
     assert.equal(syncAntigravityOAuthToken(env), true);
-    assert.equal(fs.readFileSync(acpToken, "utf8"), "TOKEN_DATA");
+    assert.equal(fs.readFileSync(acpToken, "utf8"), tokenData);
 
     // Logout removes the copied token, keeps the personal CLI token, and records
     // the marker that blocks every later sync.
     clearAntigravityCredentials(acpDir);
     assert.equal(fs.existsSync(path.join(acpDir, ANTIGRAVITY_LOGOUT_MARKER)), true);
     assert.equal(fs.existsSync(acpToken), false);
-    assert.equal(fs.readFileSync(cliToken, "utf8"), "TOKEN_DATA");
+    assert.equal(fs.readFileSync(cliToken, "utf8"), tokenData);
     assert.equal(inspectAntigravityAuth(acpDir, {}).status, "missing");
 
-    writeToken(cliToken, "TOKEN_AFTER_LOGOUT", new Date(Date.now() + 60_000));
+    writeToken(cliToken, updatedTokenData, new Date(Date.now() + 60_000));
     assert.equal(syncAntigravityOAuthToken(env), false);
     assert.equal(fs.existsSync(acpToken), false);
 
     // A successful fresh login clears the marker, so the sync resumes.
     clearAntigravityLogoutMarker(acpDir);
     assert.equal(syncAntigravityOAuthToken(env), true);
-    assert.equal(fs.readFileSync(acpToken, "utf8"), "TOKEN_AFTER_LOGOUT");
+    assert.equal(fs.readFileSync(acpToken, "utf8"), updatedTokenData);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -117,7 +124,7 @@ test("a logout marker written during the token rename wins over the copy", () =>
   const acpDir = path.join(home, ".gemini", "antigravity-acp");
   const acpToken = path.join(acpDir, "antigravity-oauth-token");
   const marker = path.join(acpDir, ANTIGRAVITY_LOGOUT_MARKER);
-  writeToken(cliToken, "TOKEN_DURING_LOGOUT");
+  writeToken(cliToken, JSON.stringify({ token: { refresh_token: "synthetic-token-during-logout" } }));
   const originalRename = fs.renameSync;
   let injected = false;
   fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {

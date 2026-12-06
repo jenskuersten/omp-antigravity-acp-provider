@@ -1,7 +1,8 @@
 // Offline auth command integration test; requires Bun but never launches ACP,
-// never touches the real ~/.gemini directory, OMP state, the macOS keychain or
-// the Linux Secret Service keyring.
+// never touches the real ~/.gemini directory, OMP state or system credential
+// stores.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,10 +10,13 @@ import { registerOmpAdapter, keychain, logoutFollow } from "../extension/index.t
 import { secretService } from "../extension/auth-sync.ts";
 import { AntigravityRuntime } from "../extension/runtime.mjs";
 import { SessionRuntimePool } from "../extension/runtime-pool.ts";
+import type { TierConnection } from "../extension/tier-connection.ts";
 
 const MARKER = "pi-antigravity-acp:managed-by-antigravity";
-const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-command-"));
-const geminiHome = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-gemini-"));
+const fifoCase = process.argv[2] === "--fifo-case" ? process.argv[3] : undefined;
+// Keep child artifacts under the parent's root so a killed child cannot leak them.
+const stateDir = await fs.mkdtemp(path.join(fifoCase ? process.argv[4] : os.tmpdir(), "omp-auth-command-"));
+const geminiHome = await fs.mkdtemp(path.join(fifoCase ? stateDir : os.tmpdir(), "omp-auth-gemini-"));
 // Isolate every Antigravity-owned path the handlers touch.
 process.env.GEMINI_HOME = geminiHome;
 // A local executable makes ensureAntigravityAcpReady resolve offline; the
@@ -34,6 +38,234 @@ logoutFollow.retryMs = 20;
 const keychainCalls: string[] = [];
 const hooks = new Map<string, Function>();
 let command: any;
+
+// Exercise the public provider stream, including first-turn discovery, rather
+// than calling an auth helper: a CLI login must reach inference without /login.
+async function checkCliLoginGuard() {
+  // These fixtures resolve POSIX shell executables and exercise POSIX FIFOs;
+  // the remaining command tests below still run on Windows.
+  if (process.platform === "win32") return;
+  const previousEnv = Object.fromEntries(
+    ["HOME", "GEMINI_HOME", "GEMINI_API_KEY", "AGY_ACP_BIN", "PATH"].map(key => [key, process.env[key]]),
+  );
+  const present = keychain.present;
+  const secretPresent = secretService.present;
+  const secretApplicable = secretService.applicable;
+  const originalHomedir = os.homedir;
+  keychain.present = async () => false;
+  const cliToken = JSON.stringify({ token: { refresh_token: "offline-cli-refresh" } });
+  const cases = [
+    { name: "cli-only login", token: cliToken, succeeds: true },
+    { name: "CLI login survives unavailable secret service", token: cliToken, secretFailure: true, succeeds: true },
+    { name: "missing credentials", succeeds: false },
+    { name: "malformed CLI credentials", token: "{", succeeds: false },
+    { name: "oversized CLI credentials", token: JSON.stringify({ token: { refresh_token: "x".repeat(2 * 1024 * 1024) } }), succeeds: false },
+    { name: "empty CLI refresh token", token: JSON.stringify({ token: { refresh_token: "" } }), succeeds: false },
+    { name: "wrong CLI token shape", token: JSON.stringify({ refresh_token: "offline-cli-refresh" }), succeeds: false },
+    { name: "corrupt ACP credentials", acpToken: "{", succeeds: false },
+    { name: "durable logout", token: cliToken, loggedOut: true, succeeds: false },
+    { name: "fresh ACP login supersedes logout marker", managed: true, loggedOut: true,
+      acpToken: JSON.stringify({ refresh_token: "offline-fresh-acp-refresh" }), succeeds: true },
+    { name: "unknown override rejects CLI login", token: cliToken, explicit: true, succeeds: false },
+    { name: "unknown override accepts ACP login", explicit: true,
+      acpToken: JSON.stringify({ refresh_token: "offline-acp-refresh" }), succeeds: true },
+    { name: "managed runtime rejects CLI login", token: cliToken, managed: true, succeeds: false },
+    { name: "managed inference accepts keychain-only login", managed: true, keychainLogin: true, succeeds: true },
+    { name: "managed preflight rejects CLI-only keychain", managed: true, cliKeychain: true, succeeds: false },
+    { name: "CLI status recognizes synced login without writes", token: cliToken, synced: true, statusOnly: true, succeeds: true },
+    { name: "CLI status recognizes personal login without syncing", token: cliToken, statusOnly: true, succeeds: true },
+    { name: "CLI status honors logout without syncing", token: cliToken, loggedOut: true, statusOnly: true, succeeds: false },
+    { name: "unavailable pinned runtime status retains diagnostics", missingRuntime: true, statusOnly: true, succeeds: false },
+    { name: "FIFO CLI credentials", fifo: "cli", succeeds: false },
+    { name: "FIFO ACP credentials", fifo: "acp", succeeds: false },
+    { name: "FIFO explicit runtime fails closed", fifo: "explicit", explicit: true, succeeds: false },
+    { name: "FIFO generated wrapper does not block preflight", fifo: "wrapper", succeeds: false },
+  ];
+  try {
+    for (const fixture of cases) {
+      if (fifoCase && fixture.name !== fifoCase) continue;
+      if (fixture.fifo && !fifoCase) {
+        // AbortSignal cannot interrupt a synchronous FIFO read. The parent
+        // enforces the deadline and kills even an event-loop-blocked child.
+        try {
+          execFileSync(process.execPath, [path.resolve(process.argv[1]), "--fifo-case", fixture.name, stateDir], {
+            // Fixture utilities use the original PATH; runtime selection gets
+            // its own isolated PATH after the child creates its FIFO.
+            env: { ...process.env, PATH: previousEnv.PATH },
+            timeout: 10_000,
+            killSignal: "SIGKILL",
+            stdio: "pipe",
+          });
+        } catch (cause) {
+          throw new Error(`${fixture.name}: subprocess failed or exceeded its 10s deadline`, { cause });
+        }
+        continue;
+      }
+      const root = path.join(stateDir, fixture.name.replaceAll(" ", "-"));
+      const state = path.join(root, "state");
+      const home = path.join(root, "home");
+      const gemini = path.join(root, "gemini");
+      const bin = path.join(root, "bin");
+      const acp = path.join(gemini, "antigravity-acp");
+      const sourceToken = path.join(gemini, "antigravity-cli", "antigravity-oauth-token");
+      const copiedToken = path.join(acp, "antigravity-oauth-token");
+      await fs.mkdir(state, { recursive: true });
+      await fs.mkdir(home, { recursive: true });
+      await fs.mkdir(bin, { recursive: true });
+      await fs.mkdir(acp, { recursive: true });
+      const cli = path.join(bin, "agy");
+      const explicit = path.join(bin, "custom-acp");
+      await fs.writeFile(cli, "#!/bin/sh\nprintf '1.5.3\\n'\n", { mode: 0o755 });
+      if (fixture.missingRuntime) await fs.unlink(cli);
+      await fs.writeFile(explicit, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      await fs.writeFile(path.join(state, "config.json"), JSON.stringify({ runtimeSource: fixture.managed ? "managed" : "cli" }));
+      const managed = path.join(home, ".local", "opt", "agy-acp", "current", "agy_acp_server.par");
+      if (fixture.managed) {
+        await fs.mkdir(path.dirname(managed), { recursive: true });
+        await fs.writeFile(managed, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      }
+      if (fixture.token !== undefined) {
+        await fs.mkdir(path.dirname(sourceToken), { recursive: true });
+        await fs.writeFile(sourceToken, fixture.token);
+      }
+      if (fixture.fifo) {
+        const fifo = fixture.fifo === "cli" ? sourceToken
+          : fixture.fifo === "explicit" ? explicit
+          : fixture.fifo === "wrapper" ? path.join(state, "agy-acp-cli.sh")
+          : path.join(acp, "acp_token.json");
+        await fs.mkdir(path.dirname(fifo), { recursive: true });
+        if (fixture.fifo === "explicit") await fs.unlink(explicit);
+        execFileSync("mkfifo", [fifo]);
+        if (fixture.fifo === "explicit") await fs.chmod(explicit, 0o755);
+      }
+      if (fixture.acpToken !== undefined) await fs.writeFile(path.join(acp, "acp_token.json"), fixture.acpToken);
+      if (fixture.synced) await fs.writeFile(copiedToken, cliToken);
+      if (fixture.loggedOut) await fs.writeFile(path.join(acp, "logged-out"), "{}");
+      if (fixture.loggedOut && fixture.acpToken !== undefined) {
+        await fs.utimes(path.join(acp, "logged-out"), new Date(1_000), new Date(1_000));
+        await fs.utimes(path.join(acp, "acp_token.json"), new Date(2_000), new Date(2_000));
+      }
+      process.env.HOME = home;
+      // Bun caches homedir at startup, unlike Node. Keep runtime selection in
+      // this fixture's isolated home on both hosts.
+      os.homedir = () => home;
+      process.env.GEMINI_HOME = gemini;
+      process.env.PATH = fixture.missingRuntime ? bin : `${bin}${path.delimiter}/usr/bin:/bin`;
+      delete process.env.GEMINI_API_KEY;
+      if (fixture.explicit) process.env.AGY_ACP_BIN = explicit;
+      else delete process.env.AGY_ACP_BIN;
+      keychain.present = async (accounts: readonly string[] = ["antigravity-acp", "antigravity"]) =>
+        fixture.keychainLogin === true || (fixture.cliKeychain === true && accounts.includes("antigravity"));
+      secretService.applicable = fixture.secretFailure ? true : secretApplicable;
+      secretService.present = fixture.secretFailure
+        ? async () => { throw new Error("offline secret service unavailable"); }
+        : secretPresent;
+      const localHooks = new Map<string, Function>();
+      const launches: Array<{ command: string } | undefined> = [];
+      type StreamEvent = { type: string; error?: { errorMessage?: string } };
+      type GuardProvider = {
+        streamSimple(model: { id: string }, context: unknown,
+          options: { apiKey: string; signal: AbortSignal }): AsyncIterable<StreamEvent>;
+      };
+      let provider: GuardProvider | undefined;
+      let prompts = 0;
+      let localCommand: { handler: (args: string, context: unknown) => Promise<void> } | undefined;
+      const modes = { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }, { id: "yolo", name: "Yolo" }] };
+      const models = { currentModelId: "gemini-3.8-flash", availableModels: [{ modelId: "gemini-3.8-flash", name: "Flash" }] };
+      await registerOmpAdapter({
+        on(name: string, handler: Function) { localHooks.set(name, handler); },
+        registerProvider(_name: string, config: unknown) {
+          // The adapter's own registration supplies this in-process contract.
+          provider = config as GuardProvider;
+        },
+        registerTool() {},
+        registerCommand(_name: string, registered: unknown) {
+          localCommand = registered as typeof localCommand;
+        },
+      }, state, options => {
+        launches.push(options.launch);
+        const exited = Promise.withResolvers<{ code: number }>();
+        const connection = {
+          process: { alive: true, pid: process.pid, exited: exited.promise },
+          async initialize() { return { protocolVersion: 1, authMethods: [{ id: "key", name: "API key" }], agentCapabilities: {} }; },
+          async authenticate() {},
+          async newSession() { return { sessionId: "fixture", modes, models }; },
+          getSessionState() { return { modes, models }; },
+          async setMode() {}, async setModel() {},
+          holdPromptWatchdog() { return () => {}; },
+          async prompt() { prompts++; return { stopReason: "end_turn" }; },
+          async cancel() {}, async closeSession() {}, async discardSession() {},
+          async retireForReplacement() {}, async confirmReplacement() {},
+          async close() { connection.process.alive = false; exited.resolve({ code: 0 }); },
+        };
+        // The fixture supplies only the transport operations used by this turn.
+        return connection as unknown as TierConnection;
+      });
+      try {
+        assert.ok(provider, "The provider must be registered before its first turn");
+        if (fixture.statusOnly) {
+          assert.ok(localCommand);
+          const notices: string[] = [];
+          await localCommand.handler("status", {
+            ui: { notify: (message: string) => notices.push(message) },
+            sessionManager: { getSessionId: () => "status-fixture" },
+          });
+          assert.match(notices.join("\n"), fixture.missingRuntime ? /Login:\s+unknown · runtime unavailable/
+            : fixture.succeeds ? /Login:\s+ready\b/ : /Login:\s+not ready\b/, fixture.name);
+          if (fixture.missingRuntime) {
+            assert.match(notices.join("\n"), /Runtime warning:/);
+            assert.match(notices.join("\n"), /Active sessions:\s+0/);
+          }
+          assert.equal(launches.length, 0, "status must not launch ACP");
+          await assert.rejects(fs.access(path.join(state, "agy-acp-cli.sh")));
+          await assert.rejects(fs.access(path.join(state, "acp-runtime-source.json")));
+          if (fixture.synced) assert.equal(await fs.readFile(copiedToken, "utf8"), cliToken);
+          else await assert.rejects(fs.access(copiedToken));
+          if (fixture.token) assert.equal(await fs.readFile(sourceToken, "utf8"), cliToken);
+          continue;
+        }
+        const readTurn = async (apiKey = MARKER) => {
+          const events: StreamEvent[] = [];
+          for await (const event of provider!.streamSimple({ id: "gemini-3.8-flash" },
+            { messages: [{ role: "user", content: "offline auth regression", timestamp: 1 }], tools: [] },
+            { apiKey, signal: AbortSignal.timeout(5000) })) events.push(event);
+          return events;
+        };
+        const events = await readTurn();
+        if (fixture.succeeds) {
+          assert.equal(events.some(event => event.type === "error"), false, `${fixture.name}: ${JSON.stringify(events)}`);
+          assert.ok(events.some(event => event.type === "done"), fixture.name);
+          assert.equal(prompts, 1, `${fixture.name}: inference must run`);
+          assert.equal(launches.length, 2, `${fixture.name}: discovery and inference must both authenticate`);
+          const expected = fixture.managed ? managed : fixture.explicit ? explicit : path.join(state, "agy-acp-cli.sh");
+          for (const launch of launches) {
+            assert.ok(launch, `${fixture.name}: spawn must carry the selected launch`);
+            assert.equal(launch.command, expected, fixture.name);
+          }
+          if (fixture.token && !fixture.explicit) assert.equal(await fs.readFile(copiedToken, "utf8"), cliToken);
+        } else {
+          const failure = events.find(event => event.type === "error");
+          assert.match(failure?.error?.errorMessage ?? "", /not signed in.*\/login/i, fixture.name);
+          assert.equal(launches.length, 0, `${fixture.name}: never start interactive ACP authentication`);
+          assert.equal(prompts, 0, fixture.name);
+          if (fixture.loggedOut) await assert.rejects(fs.access(copiedToken));
+          if (fixture.explicit || fixture.managed) await assert.rejects(fs.access(copiedToken));
+        }
+      } finally {
+        await localHooks.get("session_shutdown")?.({}, {});
+      }
+    }
+  } finally {
+    os.homedir = originalHomedir;
+    secretService.present = secretPresent;
+    secretService.applicable = secretApplicable;
+    keychain.present = present;
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
 try {
   // This fixture exercises a removable macOS keychain on every host; keep the
   // Linux Secret Service probe away from the real user keyring.
@@ -51,6 +283,8 @@ try {
     if (flushOnce) { flushOnce = false; setTimeout(() => { keychainEntry = true; }, 100); }
     return true;
   };
+  await checkCliLoginGuard();
+  if (!fifoCase) {
   const registrations: boolean[] = [];
   await registerOmpAdapter({
     on(name: string, handler: Function) { hooks.set(name, handler); },
@@ -279,7 +513,9 @@ try {
   assert.equal(registrations[registrations.length - 1], false);
   await settle(80);
   assert.equal(followNotices().length, 2, "Clearing the keyring must not schedule a followed logout");
+
   console.log("Account view, login dialog mapping, logout isolation, busy guard and OMP-logout following: PASS");
+  }
 } finally {
   keychain.applicable = originalApplicable;
   keychain.present = originalPresent;

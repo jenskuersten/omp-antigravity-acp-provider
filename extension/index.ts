@@ -39,6 +39,7 @@ import {
   authReady,
   keychain,
   logoutFollow,
+  readCliOAuthToken,
   type OmpCommandContext,
 } from "./auth-sync.ts";
 import { CatalogStore, type ConfiguredCatalogModel } from "./catalog-store.ts";
@@ -199,28 +200,40 @@ export function syncAntigravityOAuthToken(env: NodeJS.ProcessEnv = process.env):
     if (isAntigravityLoggedOut(acpDir)) return false;
     const cliToken = resolveAntigravityCliTokenPath(env);
     const acpToken = path.join(acpDir, "antigravity-oauth-token");
-    const cliStat = fs.statSync(cliToken);
-    if (!cliStat.isFile()) return false;
+    const fd = fs.openSync(cliToken, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
     try {
-      if (fs.statSync(acpToken).mtimeMs >= cliStat.mtimeMs) return false;
-    } catch { /* A missing target is always replaced. */ }
-    fs.mkdirSync(acpDir, { recursive: true, mode: 0o700 });
-    const temporary = `${acpToken}.${randomUUID()}.tmp`;
-    try {
-      fs.copyFileSync(cliToken, temporary);
-      try { fs.chmodSync(temporary, 0o600); } catch { /* Windows has no POSIX mode. */ }
-      fs.renameSync(temporary, acpToken);
-      // Logout writes its marker before deleting credentials. If it landed
-      // during this copy, the marker wins and the copied token must not revive
-      // the login.
-      if (isAntigravityLoggedOut(acpDir)) {
-        fs.rmSync(acpToken, { force: true });
-        return false;
+      const cliStat = fs.fstatSync(fd);
+      try {
+        const targetFd = fs.openSync(acpToken, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+        try {
+          const targetStat = fs.fstatSync(targetFd);
+          if (targetStat.mtimeMs >= cliStat.mtimeMs && readCliOAuthToken(targetFd, targetStat)) return false;
+        } finally {
+          fs.closeSync(targetFd);
+        }
+      } catch { /* Missing, unreadable or malformed targets can be replaced by a valid source. */ }
+      const contents = readCliOAuthToken(fd, cliStat);
+      if (!contents) return false;
+      fs.mkdirSync(acpDir, { recursive: true, mode: 0o700 });
+      const temporary = `${acpToken}.${randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(temporary, contents, { mode: 0o600, flag: "wx" });
+        if (isAntigravityLoggedOut(acpDir)) return false;
+        fs.renameSync(temporary, acpToken);
+        // Logout writes its marker before deleting credentials. If it landed
+        // during this copy, the marker wins and the copied token must not revive
+        // the login.
+        if (isAntigravityLoggedOut(acpDir)) {
+          fs.rmSync(acpToken, { force: true });
+          return false;
+        }
+      } finally {
+        fs.rmSync(temporary, { force: true });
       }
+      return true;
     } finally {
-      fs.rmSync(temporary, { force: true });
+      fs.closeSync(fd);
     }
-    return true;
   } catch {
     // Best effort: never fail runtime preparation if token sync encounters filesystem errors.
     return false;
@@ -311,18 +324,20 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
 
   // Loading this global extension must not start ACP or query Google.
   let readiness: Promise<void> | undefined;
-  let launchPlan: Promise<RuntimeLaunchPlan | undefined> | undefined;
+  let launchPlan: Promise<RuntimeLaunchPlan> | undefined;
   let selectedLaunchPlan: RuntimeLaunchPlan | undefined;
   const currentPermissionProfile = () => resolveAcpPermissionProfile(selectedLaunchPlan, permissionMode);
 
-  function prepareRuntime() {
-    syncAntigravityOAuthToken();
-    launchPlan ??= resolveRuntimeLaunchPlan(stateDir).then(plan => {
-      selectedLaunchPlan = plan;
-      return plan;
+  function getLaunchPlan(): Promise<RuntimeLaunchPlan> {
+    return launchPlan ??= resolveRuntimeLaunchPlan(stateDir).catch((error: unknown) => {
+      launchPlan = undefined;
+      throw error;
     });
-    readiness ??= launchPlan.then(async plan => {
-      if (!plan) throw new Error("ACP runtime launch plan is not ready.");
+  }
+
+  function prepareRuntime() {
+    readiness ??= getLaunchPlan().then(async plan => {
+      if (plan.source === "cli") syncAntigravityOAuthToken();
       selectedLaunchPlan = await prepareManagedRuntime(plan);
     }).catch((error: unknown) => {
       readiness = undefined;
@@ -341,7 +356,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
   // managed marker is an OMP placeholder, never a substitute credential.
   async function requireAcpAuth(apiKey?: string): Promise<void> {
     if (usableApiKey(apiKey)) return;
-    if (await authReady({ allowKeychain: selectedLaunchPlan?.source !== "managed" })) return;
+    // Authenticate the channel that preparation will actually launch, including
+    // managed fallback and explicit AGY_ACP_BIN overrides.
+    const plan = await getLaunchPlan();
+    if (plan.source === "cli") syncAntigravityOAuthToken();
+    if (await authReady({ runtimeSource: plan.source })) return;
+    if (!readiness) launchPlan = undefined;
     throw new Error("Antigravity ACP is not signed in. Run /login (or /antigravity-acp login) before sending a message.");
   }
 
@@ -765,16 +785,12 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     const source = plan ? quotaSourceForPlan(plan) : undefined;
     if (!plan || !source) return undefined;
     if (source.kind === "cli") {
-      // The probe runs agy against the isolated antigravity-acp profile. A
-      // CLI-only login reaches that profile only through this token sync, which
-      // prepareRuntime runs after an ACP login check or during sign-in; without
-      // it here, every probe would start agy's interactive sign-in instead of
-      // reporting quota.
+      // Background quota must not enter the CLI's interactive login flow.
       syncAntigravityOAuthToken();
+      if (!(await authReady({ runtimeSource: "cli" }))) return undefined;
       return fetchCliQuota(source.cliPath, signal);
     }
-    // Quota keeps the local-login credential route: OMP's usage provider has no
-    // credential parameter, so an OMP-stored API key is not forwarded here.
+    // Keep the existing local-login route for ACP quota, including keychain.
     if (!(await authReady())) return undefined;
     // The short-lived ACP session uses the exact verified launch record from the
     // same plan as inference, never a direct fixture-style command.
@@ -803,6 +819,10 @@ function createAdapterEngine(stateDir: string, createConnection: typeof defaultC
     connections,
     catalog: catalogStore,
     prepareRuntime,
+    runtimeAuthReady: async () => {
+      const plan = selectedLaunchPlan ?? await inspectRuntimeLaunchPlan(stateDir);
+      return authReady({ runtimeSource: plan.source, inspectCliSource: true });
+    },
     getContextSettings: () => contextSettings,
     // A standby carries the policy it was warmed under; any policy or
     // permission change evicts it so the next turn negotiates fresh state.

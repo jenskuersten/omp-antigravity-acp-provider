@@ -8,10 +8,13 @@ import {
   clearAntigravityCredentials,
   clearAntigravityLogoutMarker,
   inspectAntigravityAuth,
+  isAntigravityLoggedOut,
   resolveAntigravityAcpDirectory,
+  resolveAntigravityCliTokenPath,
 } from "./runtime.mjs";
 import type { AntigravityAuthHealth } from "./runtime/acp/antigravity.ts";
 import { createSecretService, runSecretTool } from "./secret-service.ts";
+import type { RuntimeLaunchSource } from "./runtime/launch.ts";
 import type { TierConnection } from "./tier-connection.ts";
 
 export const MARKER = "pi-antigravity-acp:managed-by-antigravity";
@@ -62,9 +65,9 @@ export function createKeychain(
   };
   const argsFor = (command: "find-generic-password" | "delete-generic-password", account: string): string[] =>
     [command, "-s", KEYCHAIN_SERVICE, "-a", account];
-  const present = async (): Promise<boolean | undefined> => {
+  const present = async (accounts: readonly (typeof KEYCHAIN_ACCOUNTS)[number][] = KEYCHAIN_ACCOUNTS): Promise<boolean | undefined> => {
     if (platform === "win32") {
-      for (const account of KEYCHAIN_ACCOUNTS) {
+      for (const account of accounts) {
         const target = `target=${KEYCHAIN_SERVICE}:${account}`;
         try {
           const stdout = await runWindows([`/list:LegacyGeneric:${target}`]);
@@ -76,7 +79,7 @@ export function createKeychain(
       return false;
     }
     if (platform !== "darwin") return undefined;
-    for (const account of KEYCHAIN_ACCOUNTS) {
+    for (const account of accounts) {
       if (await check(argsFor("find-generic-password", account), "Unable to inspect the Antigravity keychain entry")) return true;
     }
     return false;
@@ -201,11 +204,61 @@ export async function inspectAcpAuth(directory?: string, env: NodeJS.ProcessEnv 
   return { ...health, status: "oauth-refreshable", authType: health.authType ?? "oauth-personal", keyring: true };
 }
 
-export async function authReady(options: { allowKeychain?: boolean } = {}): Promise<boolean> {
-  const health = await inspectAcpAuth();
-  if (health.status === "api-key-env" || health.status === "oauth-refreshable") return true;
+const MAX_CLI_OAUTH_TOKEN_BYTES = 1024 * 1024;
+
+// Read only the observed regular file plus one byte: a source that grows after
+// fstat is rejected without allowing an unbounded read or copying partial JSON.
+export function readCliOAuthToken(fd: number, stat = fs.fstatSync(fd)): Buffer | undefined {
+  if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CLI_OAUTH_TOKEN_BYTES) return undefined;
+  const bytes = Buffer.allocUnsafe(stat.size + 1);
+  let length = 0;
+  while (length < bytes.length) {
+    const count = fs.readSync(fd, bytes, length, bytes.length - length, length);
+    if (count === 0) break;
+    length += count;
+  }
+  if (length > stat.size) return undefined;
+  const contents = bytes.subarray(0, length);
+  try {
+    const token = JSON.parse(contents.toString("utf8")) as { token?: { refresh_token?: unknown } } | null;
+    if (typeof token?.token?.refresh_token !== "string" || token.token.refresh_token.trim().length === 0) return undefined;
+    return contents;
+  } catch {
+    return undefined;
+  }
+}
+
+function cliOAuthTokenPresent(file: string): boolean {
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      return readCliOAuthToken(fd) !== undefined;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+export async function authReady(options: { allowKeychain?: boolean; runtimeSource?: RuntimeLaunchSource; inspectCliSource?: boolean } = {}): Promise<boolean> {
+  const directory = resolveAntigravityAcpDirectory();
+  // Only a positively selected CLI channel is known to consume this format.
+  // An arbitrary AGY_ACP_BIN may use a different credential store entirely.
+  if (options.runtimeSource === "cli" && !isAntigravityLoggedOut(directory)) {
+    const tokenPresent = cliOAuthTokenPresent(path.join(directory, "antigravity-oauth-token"))
+      || (options.inspectCliSource === true && cliOAuthTokenPresent(resolveAntigravityCliTokenPath()));
+    if (tokenPresent) return !isAntigravityLoggedOut(directory);
+  }
+  const health = await inspectAcpAuth(directory);
+  // A fresh ACP token is an independent login; the logout marker only blocks
+  // reviving credentials from the CLI copy or system keyring.
+  if (health.status === "api-key-env" || (health.status === "oauth-refreshable" && !health.keyring)) return true;
+  if (isAntigravityLoggedOut(directory)) return false;
+  if (health.status === "oauth-refreshable") return true;
   if (options.allowKeychain === false) return false;
-  return (await keychain.present()) === true;
+  const accounts = options.runtimeSource === "managed" ? ["antigravity-acp"] as const : KEYCHAIN_ACCOUNTS;
+  return (await keychain.present(accounts)) === true && !isAntigravityLoggedOut(directory);
 }
 
 interface OmpCredentialStore {

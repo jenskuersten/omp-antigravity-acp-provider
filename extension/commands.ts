@@ -77,6 +77,8 @@ export interface CommandControllerDeps {
   auth: CommandAuthCoordinator;
   catalog: CatalogStore;
   prepareRuntime: () => Promise<void>;
+  // Read-only readiness for the adapter's selected runtime channel.
+  runtimeAuthReady?: () => Promise<boolean>;
   getContextSettings: () => ContextSettings;
   setContextSettings: (next: ContextSettings) => void;
   getToolPolicy: () => ToolPolicy;
@@ -594,8 +596,14 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
       const thinking = [...deps.connections].map(connection => connection.confirmedThinking).filter((value): value is { model: string; effort: string } => Boolean(value));
       const stopped = snapshot.processes.filter(process => process.alive === false).length;
       const ignoredNoise = snapshot.processes.reduce((total, process) => total + (process.ignoredStdoutNoiseLines ?? 0), 0);
-      const ready = await authReady();
-      const login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
+      let login = "unknown · runtime unavailable";
+      let runtimeWarning: string | undefined;
+      try {
+        const ready = await (deps.runtimeAuthReady?.() ?? authReady());
+        login = ready ? "ready" : `not ready · ${(await inspectAcpAuth()).status}`;
+      } catch (error) {
+        runtimeWarning = errorMessageOf(error);
+      }
       ctx.ui.notify(section("Antigravity ACP (OMP adapter)", [
         ["Login", login],
         ["Runtime", versions.join(", ") || undefined],
@@ -607,7 +615,7 @@ export function createAntigravityCommandHandler(deps: CommandControllerDeps) {
         ["Usage record", formatUsageRecord(snapshot.metrics)],
         ["Latest quota", snapshot.metrics.latestQuota ? formatLatestQuota(snapshot.metrics.latestQuota) : undefined],
         ["Active sessions", snapshot.bindings],
-        ["Runtime warning", stopped ? `${stopped} stopped process${stopped === 1 ? "" : "es"}` : undefined],
+        ["Runtime warning", [runtimeWarning, stopped ? `${stopped} stopped process${stopped === 1 ? "" : "es"}` : undefined].filter(Boolean).join(" · ") || undefined],
         ["API warning", ignoredNoise ? `${formatNumber(ignoredNoise)} ignored stdout noise line${ignoredNoise === 1 ? "" : "s"}` : undefined],
       ]), "info");
     } finally {

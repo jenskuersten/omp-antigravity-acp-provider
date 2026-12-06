@@ -289,8 +289,9 @@ function explicitAcpCommand(
       ? path.join(home, configured.slice(2)) : configured;
   if (platform !== "linux") return { command, args: [] };
   try {
-    const fd = fs.openSync(command, "r");
+    const fd = fs.openSync(command, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
     try {
+      if (!fs.fstatSync(fd).isFile()) return { command, args: [] };
       const prefix = Buffer.alloc(2);
       const count = fs.readSync(fd, prefix, 0, prefix.length, 0);
       return { command, args: prefix.subarray(0, count).toString("utf8") === "#!" ? [] : ["--uid="] };
@@ -515,7 +516,19 @@ function cliWrapperScript(agyPath: string, platform: NodeJS.Platform = process.p
 
 export function writeCliWrapper(file: string, script: string): void {
   let existing: string | undefined;
-  try { existing = fs.readFileSync(file, "utf8"); } catch { /* Absent or unreadable. */ }
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      const stat = fs.fstatSync(fd);
+      if (stat.isFile() && stat.size === Buffer.byteLength(script)) {
+        const bytes = Buffer.allocUnsafe(stat.size + 1);
+        const count = fs.readSync(fd, bytes, 0, bytes.length, 0);
+        existing = bytes.toString("utf8", 0, count);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch { /* Absent, nonregular or unreadable: replace atomically below. */ }
   if (existing === script) {
     // Repeated selection must converge on an executable wrapper even when only
     // the mode was damaged. A chmod/stat failure still fails closed here or in
